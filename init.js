@@ -3,14 +3,13 @@ const ui = require("@opencode/ui")
 
 const LIMITS_PATH = "/api/experimental/usage/limits"
 const USAGE_API_URL = "https://opencode.ai/zen/go/v1/usage"
+const CONSOLE_API_URL = "https://opencode.ai/console/api"
 const REFRESH_MS = 60000
 const TICK_MS = 30000
 const KEY_TTL_MS = 300000
 const CHART_H = 140
 const CHART_W = 804
 const DAY_MS = 86400000
-const STATS_WORKERS = 6
-const MESSAGE_WORKERS = 5
 
 const WINDOWS = [
   {
@@ -52,14 +51,14 @@ const TABS = [
   { key: "tokens", label: "Tokens" },
 ]
 
-// Five distinct token types, always shown together. No red or duplicate blue:
-// Input was accent, now neutral strong; Cache read keeps the accent; Output/Reasoning/write stay distinct.
+// Five token types reported by the OpenCode Console usage API.
+// No red or duplicate blue: Input stays neutral strong; Output/Cache write 5m are green/warning; Cache read is accent.
 const TOKEN_TYPES = [
   { key: "input", label: "Input", color: "text-strong" },
   { key: "output", label: "Output", color: "status-success" },
-  { key: "reasoning", label: "Reasoning", color: "status-warning" },
   { key: "cacheRead", label: "Cache read", color: "accent" },
-  { key: "cacheWrite", label: "Cache write", color: "text-faint" },
+  { key: "cacheWrite5m", label: "Cache write 5m", color: "status-warning" },
+  { key: "cacheWrite1h", label: "Cache write 1h", color: "text-faint" },
 ]
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -123,6 +122,13 @@ function formatInt(value) {
     out += s[i]
   }
   return (n < 0 ? "-" : "") + out
+}
+
+function costText(microCents) {
+  const usd = num(microCents) / 100000000
+  if (usd <= 0) return "$0.00"
+  if (usd < 0.01) return "$" + usd.toFixed(4)
+  return "$" + usd.toFixed(2)
 }
 
 function shareText(part, whole) {
@@ -191,46 +197,31 @@ function num(value) {
 }
 
 function zeroTypes() {
-  return { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 }
-}
-
-function addTokens(types, tk) {
-  if (!tk || typeof tk !== "object") return
-  const cache = tk.cache && typeof tk.cache === "object" ? tk.cache : {}
-  types.input += num(tk.input)
-  types.output += num(tk.output)
-  types.reasoning += num(tk.reasoning)
-  types.cacheRead += num(cache.read)
-  types.cacheWrite += num(cache.write)
+  return { input: 0, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0, total: 0 }
 }
 
 function finalizeTypes(types) {
-  types.total = types.input + types.output + types.reasoning + types.cacheRead + types.cacheWrite
+  types.total = types.input + types.output + types.cacheRead + types.cacheWrite5m + types.cacheWrite1h
   return types
 }
 
-function parseStatTokens(raw) {
-  if (!raw || typeof raw !== "object") return null
-  const types = zeroTypes()
-  addTokens(types, raw)
-  return finalizeTypes(types)
-}
-
-function parseStats(json, rangeKey) {
+function parseSummary(json) {
   if (!json || typeof json !== "object") return null
-  const tokens = parseStatTokens(json.tokens)
-  if (!tokens) return null
-  const rng = json.range && typeof json.range === "object" ? json.range : {}
+  if (!("totalInputTokens" in json) && !("totalOutputTokens" in json) && !("totalRequests" in json)) return null
+  const types = zeroTypes()
+  types.input = num(json.totalInputTokens)
+  types.output = num(json.totalOutputTokens)
+  types.cacheRead = num(json.totalCacheReadTokens)
+  types.cacheWrite5m = num(json.totalCacheWrite5mTokens)
+  types.cacheWrite1h = num(json.totalCacheWrite1hTokens)
+  finalizeTypes(types)
+  const costMicroCents = num(json.totalCostMicroCents)
   return {
-    rangeKey,
-    totalTokens: tokens.total,
-    types: tokens,
-    sessions: num(json.sessions),
-    subagents: num(json.subagents),
-    prompts: num(json.prompts),
-    steps: num(json.steps),
-    cost: num(json.cost),
-    rangeFrom: Number(rng.from) || 0,
+    totalTokens: types.total,
+    types: types,
+    requests: num(json.totalRequests),
+    cost: costMicroCents / 100000000,
+    costMicroCents: costMicroCents,
   }
 }
 
@@ -289,14 +280,39 @@ function addDays(dayStart, delta) {
   return d.getTime()
 }
 
-function dayTitle(ms) {
-  const d = new Date(ms)
-  return WEEKDAYS[d.getDay()] + ", " + MONTHS[d.getMonth()] + " " + d.getDate()
+function utcDateForIndex(idx) {
+  return new Date(idx * DAY_MS)
 }
 
-function dayAxis(ms) {
-  const d = new Date(ms)
-  return MONTHS[d.getMonth()] + " " + d.getDate()
+function utcDayAxis(idx) {
+  const d = utcDateForIndex(idx)
+  return MONTHS[d.getUTCMonth()] + " " + d.getUTCDate()
+}
+
+function utcDayTitle(idx) {
+  const d = utcDateForIndex(idx)
+  return WEEKDAYS[d.getUTCDay()] + ", " + MONTHS[d.getUTCMonth()] + " " + d.getUTCDate()
+}
+
+function utcSpanTitle(fromIdx, toIdx) {
+  const a = utcDateForIndex(fromIdx)
+  const b = utcDateForIndex(toIdx)
+  if (fromIdx === toIdx) return MONTHS[a.getUTCMonth()] + " " + a.getUTCDate()
+  if (a.getUTCFullYear() === b.getUTCFullYear()) {
+    if (a.getUTCMonth() === b.getUTCMonth()) return MONTHS[a.getUTCMonth()] + " " + a.getUTCDate() + "-" + b.getUTCDate()
+    return MONTHS[a.getUTCMonth()] + " " + a.getUTCDate() + " - " + MONTHS[b.getUTCMonth()] + " " + b.getUTCDate()
+  }
+  return (
+    MONTHS[a.getUTCMonth()] + " " + a.getUTCDate() + ", " + a.getUTCFullYear() +
+    " - " + MONTHS[b.getUTCMonth()] + " " + b.getUTCDate() + ", " + b.getUTCFullYear()
+  )
+}
+
+function dayIndexFromYmd(text) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(text || "").trim())
+  if (!m) return null
+  const ms = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))
+  return Number.isFinite(ms) ? Math.floor(ms / DAY_MS) : null
 }
 
 function isCustomSig(key) {
@@ -333,68 +349,26 @@ function spanTitle(fromMs, toMs) {
   return MONTHS[a.getMonth()] + " " + a.getDate() + " - " + MONTHS[b.getMonth()] + " " + b.getDate()
 }
 
-function bucketSum(buckets) {
-  let total = 0
-  for (let i = 0; i < buckets.length; i++) total += num(buckets[i].total)
-  return total
-}
-
 function fallbackSeries(parsed, requestedRange) {
   const range = rangeByKey(requestedRange)
   const label = range.custom ? range.label : requestedRange === "today" ? "Today" : range.label
   return {
     kind: "total",
     total: parsed.totalTokens,
+    requests: parsed.requests,
+    costMicroCents: parsed.costMicroCents,
     note: null,
     buckets: [
       {
         key: "total",
         axis: label,
         title: requestedRange === "all" ? "All time" : label,
-        types: parsed.types,
         total: parsed.totalTokens,
+        requests: parsed.requests,
+        costMicroCents: parsed.costMicroCents,
       },
     ],
   }
-}
-
-async function mapLimit(items, limit, fn) {
-  if (!items || !items.length) return
-  let idx = 0
-  const n = Math.min(limit, items.length)
-  async function worker() {
-    while (idx < items.length) {
-      const i = idx
-      idx += 1
-      await fn(items[i], i)
-    }
-  }
-  const workers = []
-  for (let i = 0; i < n; i++) workers.push(worker())
-  await Promise.all(workers)
-}
-
-function segmentHeights(tokens, totalH) {
-  const counts = []
-  let sum = 0
-  for (let i = 0; i < TOKEN_TYPES.length; i++) {
-    const c = num(tokens[TOKEN_TYPES[i].key])
-    counts.push(c)
-    sum += c
-  }
-  if (sum <= 0) return [0, 0, 0, 0, 0]
-  const hs = []
-  let outSum = 0
-  let maxIdx = 0
-  for (let i = 0; i < counts.length; i++) {
-    const h = counts[i] > 0 ? Math.max(1, Math.round((counts[i] / sum) * totalH)) : 0
-    hs.push(h)
-    outSum += h
-    if (counts[i] > counts[maxIdx]) maxIdx = i
-  }
-  let diff = totalH - outSum
-  hs[maxIdx] = Math.max(1, hs[maxIdx] + diff)
-  return hs
 }
 
 module.exports = plugin.defineWindow((ctx) => {
@@ -681,289 +655,245 @@ module.exports = plugin.defineWindow((ctx) => {
     changed.Fire()
   }
 
-  function cliSpec() {
-    if (!App || !Process) return null
-    let cli = null
-    try {
-      cli = App.CliCommand()
-    } catch (e) {
-      cli = null
-    }
-    if (!cli || !cli.program) return null
-    return { program: cli.program, args: Array.isArray(cli.args) ? cli.args.slice() : [] }
-  }
-
-  function cliFailure(out) {
-    if (!out) return "no response"
-    if (out.error) return String(out.error).slice(0, 140)
-    if (out.timedOut) return "timed out"
-    if (out.stderr) return String(out.stderr).slice(0, 140)
-    return "exit code " + (out.code != null ? out.code : "?")
-  }
-
-  async function runCli(extraArgs, timeout) {
-    const cli = cliSpec()
-    if (!cli) throw new Error("The app CLI is unavailable")
-    for (let i = 0; i < extraArgs.length; i++) cli.args.push(extraArgs[i])
-    let out = null
-    try {
-      out = await Process.RunAsync({ program: cli.program, args: cli.args, timeout })
-    } catch (e) {
-      out = null
-    }
-    if (!out || !out.ok) throw new Error(cliFailure(out))
-    let json = null
-    try {
-      json = JSON.parse(out.stdout)
-    } catch (e) {
-      json = null
-    }
-    if (!json || typeof json !== "object") throw new Error("Unexpected statistics response")
-    return json
-  }
-
-  async function runStatsAggregate(requestedRange) {
+  function consoleQueryPlan(requestedRange, now) {
     const range = rangeByKey(requestedRange)
-    const args = ["stats", "--json", "--cost"]
-    if (range.days) args.push("--days", String(range.days))
-    else args.push("--all")
-    return runCli(args, 25)
-  }
-
-  async function fetchCumulativeTokens(days) {
-    const json = await runCli(["stats", "--json", "--days", String(days)], 25)
-    const tokens = parseStatTokens(json.tokens)
-    if (!tokens) throw new Error("Unexpected statistics response")
-    return tokens
-  }
-
-  function zeroCumulativeStats() {
-    return { types: zeroTypes(), sessions: 0, subagents: 0, prompts: 0, steps: 0, cost: 0 }
-  }
-
-  async function fetchCumulativeStats(days) {
-    if (days <= 0) return zeroCumulativeStats()
-    const json = await runCli(["stats", "--json", "--cost", "--days", String(days)], 25)
-    const tokens = parseStatTokens(json.tokens)
-    if (!tokens) throw new Error("Unexpected statistics response")
+    const utcTodayIdx = Math.floor(now / DAY_MS)
+    if (range.custom) {
+      const from = formatDayInput(range.fromDay)
+      const to = formatDayInput(range.toDay)
+      const q = "range=all&from=" + from + "&to=" + to
+      return {
+        range: range,
+        mode: "day",
+        summary: q,
+        series: q + "&bucket=day",
+        startIdx: dayIndexFromYmd(from),
+        endIdx: dayIndexFromYmd(to),
+        utcTodayIdx: utcTodayIdx,
+      }
+    }
+    if (range.key === "today") {
+      const since = encodeURIComponent(new Date(startOfDay(now)).toISOString())
+      const q = "range=24h&since=" + since
+      return {
+        range: range,
+        mode: "hour",
+        summary: q,
+        series: q + "&bucket=hour",
+        startIdx: null,
+        endIdx: utcTodayIdx,
+        utcTodayIdx: utcTodayIdx,
+      }
+    }
+    if (range.key === "7d") {
+      return {
+        range: range,
+        mode: "day",
+        summary: "range=7d",
+        series: "range=7d&bucket=day",
+        startIdx: utcTodayIdx - 6,
+        endIdx: utcTodayIdx,
+        utcTodayIdx: utcTodayIdx,
+      }
+    }
+    if (range.key === "30d") {
+      return {
+        range: range,
+        mode: "day",
+        summary: "range=30d",
+        series: "range=30d&bucket=day",
+        startIdx: utcTodayIdx - 29,
+        endIdx: utcTodayIdx,
+        utcTodayIdx: utcTodayIdx,
+      }
+    }
     return {
-      types: tokens,
-      sessions: num(json.sessions),
-      subagents: num(json.subagents),
-      prompts: num(json.prompts),
-      steps: num(json.steps),
-      cost: num(json.cost),
+      range: range,
+      mode: "day",
+      summary: "range=all",
+      series: "range=all&bucket=day",
+      startIdx: null,
+      endIdx: utcTodayIdx,
+      utcTodayIdx: utcTodayIdx,
     }
   }
 
-  async function runStatsCustom(sig, now) {
-    const range = rangeByKey(sig)
-    if (!range.custom) throw new Error("Invalid custom range")
-    const todayStart = startOfDay(now)
-    const fromOffset = Math.max(0, Math.round((todayStart - range.fromDay) / DAY_MS))
-    const toOffset = Math.max(0, Math.round((todayStart - range.toDay) / DAY_MS))
-    if (toOffset > fromOffset) throw new Error("Invalid custom range")
-    const pair = await Promise.all([fetchCumulativeStats(toOffset), fetchCumulativeStats(fromOffset + 1)])
-    const lo = pair[0]
-    const hi = pair[1]
-    const types = zeroTypes()
-    for (let t = 0; t < TOKEN_TYPES.length; t++) {
-      const key = TOKEN_TYPES[t].key
-      const value = Math.max(0, num(hi.types[key]) - num(lo.types[key]))
-      types[key] = value
-      types.total += value
-    }
-    return {
-      rangeKey: sig,
-      totalTokens: types.total,
-      types: types,
-      sessions: Math.max(0, hi.sessions - lo.sessions),
-      subagents: Math.max(0, hi.subagents - lo.subagents),
-      prompts: Math.max(0, hi.prompts - lo.prompts),
-      steps: Math.max(0, hi.steps - lo.steps),
-      cost: Math.max(0, hi.cost - lo.cost),
-      rangeFrom: range.fromDay,
-    }
-  }
-
-  async function fetchHourJson(path) {
-    if (!Server) return null
+  async function fetchConsoleJson(path, key) {
+    if (!Http) throw new Error("The network service is unavailable in this app build")
     let res = null
     try {
-      res = await Server.RequestAsync("GET", path, undefined, { timeout: 30 })
+      res = await Http.FetchAsync({
+        url: CONSOLE_API_URL + path,
+        method: "GET",
+        headers: { Authorization: "Bearer " + key, Accept: "application/json" },
+        timeout: 20,
+      })
     } catch (e) {
       res = null
     }
-    if (!res || !res.ok || !res.json || typeof res.json !== "object") return null
+    if (!res) throw new Error("No response from the OpenCode Console API")
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) {
+        cachedKey = null
+        cachedKeyAt = 0
+      }
+      const msg = res.error ? String(res.error) : "HTTP " + res.status
+      throw new Error("OpenCode Console API error (" + msg + ")")
+    }
+    if (!res.json || typeof res.json !== "object") throw new Error("Unexpected response from the OpenCode Console API")
     return res.json
   }
 
-  async function loadHourBuckets(now) {
-    const dayStart = startOfDay(now)
+  function extractCostRecords(json) {
+    let list = json
+    if (json && !Array.isArray(json) && typeof json === "object") {
+      if (Array.isArray(json.data)) list = json.data
+      else if (Array.isArray(json.items)) list = json.items
+      else if (Array.isArray(json.buckets)) list = json.buckets
+    }
+    if (!Array.isArray(list)) return null
+    const out = []
+    for (let i = 0; i < list.length; i++) {
+      const raw = list[i]
+      if (!raw || typeof raw !== "object" || typeof raw.date !== "string") continue
+      const ms = Date.parse(raw.date)
+      if (!Number.isFinite(ms)) continue
+      out.push({
+        ms: ms,
+        idx: Math.floor(ms / DAY_MS),
+        total: num(raw.totalTokens),
+        requests: num(raw.totalRequests),
+        costMicroCents: num(raw.totalCostMicroCents),
+      })
+    }
+    return out
+  }
+
+  function buildHourlySeries(records) {
     const buckets = []
     for (let h = 0; h < 24; h++) {
       buckets.push({
         key: "h-" + h,
         axis: pad2(h),
         title: "Today · " + pad2(h) + ":00-" + pad2((h + 1) % 24) + ":00",
-        types: zeroTypes(),
         total: 0,
+        requests: 0,
+        costMicroCents: 0,
       })
     }
-    const list = await fetchHourJson("/api/session?limit=100")
-    if (!list || !Array.isArray(list.data)) throw new Error("Session list unavailable")
-    const active = []
-    for (let i = 0; i < list.data.length; i++) {
-      const s = list.data[i]
-      if (!s || !s.id) continue
-      const updated = s.time ? Number(s.time.updated) || 0 : 0
-      if (!updated || updated >= dayStart) active.push(s)
+    for (let i = 0; i < records.length; i++) {
+      const rec = records[i]
+      const hour = new Date(rec.ms).getHours()
+      if (hour < 0 || hour > 23) continue
+      const b = buckets[hour]
+      b.total += rec.total
+      b.requests += rec.requests
+      b.costMicroCents += rec.costMicroCents
     }
-    if (!active.length) return buckets
-
-    let okPages = 0
-    await mapLimit(active, MESSAGE_WORKERS, async (s) => {
-      let cursor = null
-      for (let page = 0; page < 80; page++) {
-        let path = "/api/session/" + Server.EncodeUri(String(s.id)) + "/message?type=assistant&limit=50"
-        if (cursor) path += "&cursor=" + Server.EncodeUri(cursor)
-        const json = await fetchHourJson(path)
-        if (!json) break
-        if (!Array.isArray(json.data)) break
-        okPages += 1
-        let stop = false
-        for (let i = 0; i < json.data.length; i++) {
-          const m = json.data[i]
-          const created = m && m.time ? Number(m.time.created) : 0
-          if (!created) continue
-          if (created < dayStart) {
-            stop = true
-            continue
-          }
-          if (!m.tokens) continue
-          const hour = new Date(created).getHours()
-          addTokens(buckets[hour].types, m.tokens)
-        }
-        const next = json.cursor && json.cursor.next ? String(json.cursor.next) : null
-        if (stop || !next) break
-        cursor = next
-      }
-    })
-    if (!okPages) throw new Error("Message history unavailable")
+    let total = 0
+    let requests = 0
+    let costMicroCents = 0
     for (let i = 0; i < buckets.length; i++) {
-      finalizeTypes(buckets[i].types)
-      buckets[i].total = buckets[i].types.total
+      total += buckets[i].total
+      requests += buckets[i].requests
+      costMicroCents += buckets[i].costMicroCents
     }
-    return buckets
+    return {
+      kind: "hour",
+      buckets: buckets,
+      total: total,
+      requests: requests,
+      costMicroCents: costMicroCents,
+      note: null,
+    }
   }
 
-  async function buildDaySeries(requestedRange, parsed, now) {
-    const range = rangeByKey(requestedRange)
-    const todayStart = startOfDay(now)
-    let base = 0
-    let endDay = todayStart
-    let totalDays = 1
-    if (range.custom) {
-      totalDays = range.days
-      endDay = range.toDay
-      base = Math.max(0, Math.round((todayStart - range.toDay) / DAY_MS))
-    } else if (range.days) {
-      totalDays = range.days
-    } else if (parsed.rangeFrom) {
-      const diffDays = (todayStart - startOfDay(parsed.rangeFrom)) / DAY_MS
-      totalDays = Math.max(1, Math.round(diffDays) + 1)
+  function buildDailySeries(plan, records) {
+    const byDay = {}
+    for (let i = 0; i < records.length; i++) {
+      const rec = records[i]
+      let acc = byDay[rec.idx]
+      if (!acc) {
+        acc = { total: 0, requests: 0, costMicroCents: 0 }
+        byDay[rec.idx] = acc
+      }
+      acc.total += rec.total
+      acc.requests += rec.requests
+      acc.costMicroCents += rec.costMicroCents
     }
+    const endIdx = plan.endIdx
+    let startIdx = plan.startIdx
+    if (startIdx == null) {
+      const keys = Object.keys(byDay)
+        .map(Number)
+        .sort(function (a, b) {
+          return a - b
+        })
+      startIdx = keys.length ? keys[0] : endIdx
+    }
+    if (startIdx > endIdx) startIdx = endIdx
+    const totalDays = endIdx - startIdx + 1
     let step = 1
     if (totalDays > 60) step = 7
     if (totalDays > 180) step = 30
     if (totalDays > 1800) step = Math.ceil(totalDays / 60)
     const spans = []
     for (let s = 0; s < totalDays; s += step) spans.push({ s: s, e: Math.min(totalDays, s + step) })
-
-    const topK = base + totalDays
-    const needMap = {}
-    if (base > 0 && base < topK) needMap[base] = true
-    for (let i = 0; i < spans.length; i++) {
+    const buckets = []
+    for (let i = spans.length - 1; i >= 0; i--) {
       const span = spans[i]
-      const fromK = base + span.s
-      const toK = base + span.e
-      if (fromK > 0 && fromK < topK) needMap[fromK] = true
-      if (toK > 0 && toK < topK) needMap[toK] = true
-    }
-    if (base > 0) needMap[topK] = true
-    const ks = Object.keys(needMap)
-      .map(Number)
-      .sort(function (a, b) {
-        return a - b
-      })
-
-    const cum = {}
-    cum[0] = zeroTypes()
-    if (base === 0) cum[topK] = parsed.types
-    let failed = false
-    await mapLimit(ks, STATS_WORKERS, async (k) => {
-      try {
-        cum[k] = await fetchCumulativeTokens(k)
-      } catch (e) {
-        failed = true
+      const latestIdx = endIdx - span.s
+      const earliestIdx = endIdx - (span.e - 1)
+      let total = 0
+      let requests = 0
+      let costMicroCents = 0
+      for (let d = earliestIdx; d <= latestIdx; d++) {
+        const acc = byDay[d]
+        if (!acc) continue
+        total += acc.total
+        requests += acc.requests
+        costMicroCents += acc.costMicroCents
       }
-    })
-    if (failed) throw new Error("Daily breakdown unavailable")
-
-    const newestFirst = []
-    for (let i = 0; i < spans.length; i++) {
-      const span = spans[i]
-      const hi = cum[base + span.e] || zeroTypes()
-      const lo = cum[base + span.s] || zeroTypes()
-      const types = zeroTypes()
-      for (let t = 0; t < TOKEN_TYPES.length; t++) {
-        const key = TOKEN_TYPES[t].key
-        const value = Math.max(0, num(hi[key]) - num(lo[key]))
-        types[key] = value
-        types.total += value
-      }
-      const latestMs = addDays(endDay, -span.s)
-      const earliestMs = addDays(endDay, -(span.e - 1))
       let axis = ""
       let title = ""
       if (step === 1) {
-        axis = dayAxis(latestMs)
-        title = dayTitle(latestMs)
+        axis = utcDayAxis(latestIdx)
+        title = utcDayTitle(latestIdx)
       } else {
-        axis = dayAxis(earliestMs)
-        title = spanTitle(earliestMs, latestMs)
+        axis = utcDayAxis(earliestIdx)
+        title = utcSpanTitle(earliestIdx, latestIdx)
       }
-      newestFirst.push({ key: "d-" + earliestMs, axis: axis, title: title, types: types, total: types.total })
+      buckets.push({
+        key: "d-" + earliestIdx,
+        axis: axis,
+        title: title,
+        total: total,
+        requests: requests,
+        costMicroCents: costMicroCents,
+      })
     }
-    newestFirst.reverse()
+    let total = 0
+    let requests = 0
+    let costMicroCents = 0
+    for (let i = 0; i < buckets.length; i++) {
+      total += buckets[i].total
+      requests += buckets[i].requests
+      costMicroCents += buckets[i].costMicroCents
+    }
     return {
       kind: step === 1 ? "day" : step === 7 ? "week" : "month",
-      buckets: newestFirst,
-      total: bucketSum(newestFirst),
+      buckets: buckets,
+      total: total,
+      requests: requests,
+      costMicroCents: costMicroCents,
       note: null,
     }
   }
 
-  async function buildSeries(requestedRange, parsed, now) {
-    if (requestedRange === "today") {
-      try {
-        const buckets = await loadHourBuckets(now)
-        const total = bucketSum(buckets)
-        if (parsed.totalTokens > 0 && total <= 0) throw new Error("No hourly token data")
-        return { kind: "hour", buckets: buckets, total: total, note: null }
-      } catch (e) {
-        const fb = fallbackSeries(parsed, requestedRange)
-        fb.note = "Hourly breakdown unavailable - showing the daily total."
-        return fb
-      }
-    }
-    try {
-      return await buildDaySeries(requestedRange, parsed, now)
-    } catch (e) {
-      const fb = fallbackSeries(parsed, requestedRange)
-      fb.note = "Daily breakdown unavailable - showing the period total."
-      return fb
-    }
+  function buildSeries(plan, records) {
+    if (!records) return null
+    if (plan.mode === "hour") return buildHourlySeries(records)
+    return buildDailySeries(plan, records)
   }
 
   async function loadTokenStats() {
@@ -972,6 +902,7 @@ module.exports = plugin.defineWindow((ctx) => {
     tokenQueued = false
     tokenLastAttempt = Date.now()
     const requestedRange = rangeKey()
+    const now = Date.now()
     if (!tokenInfo || tokenInfo.rangeKey !== requestedRange) tokenStatus = "loading"
     changed.Fire()
 
@@ -979,14 +910,28 @@ module.exports = plugin.defineWindow((ctx) => {
     let series = null
     let errorMsg = null
     try {
-      if (isCustomSig(requestedRange)) {
-        parsed = await runStatsCustom(requestedRange, Date.now())
-      } else {
-        const json = await runStatsAggregate(requestedRange)
-        parsed = parseStats(json, requestedRange)
+      const key = await readKey(false)
+      if (!key) {
+        throw new Error(
+          'No OpenCode Go credential found. Sign in to OpenCode Go or run "opencode auth login", then press Refresh.',
+        )
       }
-      if (!parsed) throw new Error("Unexpected statistics response")
-      series = await buildSeries(requestedRange, parsed, Date.now())
+      const plan = consoleQueryPlan(requestedRange, now)
+      const pair = await Promise.all([
+        fetchConsoleJson("/usage/summary?" + plan.summary, key),
+        fetchConsoleJson("/usage/cost-by-day?" + plan.series, key).catch(function () {
+          return null
+        }),
+      ])
+      parsed = parseSummary(pair[0])
+      if (!parsed) throw new Error("Unexpected response from the OpenCode Console API")
+      const records = pair[1] == null ? null : extractCostRecords(pair[1])
+      series = records ? buildSeries(plan, records) : null
+      if (series && parsed.totalTokens > 0 && series.total <= 0) series = null
+      if (!series) {
+        series = fallbackSeries(parsed, requestedRange)
+        series.note = "Detailed activity unavailable - showing the period total."
+      }
     } catch (e) {
       errorMsg = shortError(e)
     }
@@ -996,12 +941,15 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     tokenLoading = false
     if (parsed) {
-      tokenInfo = Object.assign({}, parsed, { series: series || fallbackSeries(parsed, requestedRange) })
+      tokenInfo = Object.assign({}, parsed, {
+        rangeKey: requestedRange,
+        series: series || fallbackSeries(parsed, requestedRange),
+      })
       tokenStatus = "ready"
       tokenError = null
     } else {
       tokenStatus = "error"
-      tokenError = errorMsg || "Could not load token statistics"
+      tokenError = errorMsg || "Could not load token usage"
     }
     changed.Fire()
     if (tokenQueued) {
@@ -1533,22 +1481,23 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function barA11y(bucket, series, selectedRange) {
-    const parts = []
-    for (let i = 0; i < TOKEN_TYPES.length; i++) {
-      const t = TOKEN_TYPES[i]
-      parts.push(t.label + " " + formatInt(num(bucket.types[t.key])))
-    }
-    return (
+    let text =
       bucket.title +
       ", " +
       formatInt(bucket.total) +
       " tokens, " +
       shareText(bucket.total, series.total) +
       " of " +
-      rangeWord(selectedRange) +
-      ": " +
-      parts.join(", ")
-    )
+      rangeWord(selectedRange)
+    if (bucket.requests > 0) text += ", " + formatInt(bucket.requests) + " requests"
+    return text
+  }
+
+  function barMetricRow(key, label, value) {
+    return ui.row({ key: "tt-row-" + key, w: "full", align: "center", gap: 6 }, [
+      ui.text(label, { key: "tt-label-" + key, size: 10, color: "text-weak", grow: 1, minW: 0 }),
+      ui.text(value, { key: "tt-value-" + key, size: 10, color: "text-base", mono: true, shrink: false }),
+    ])
   }
 
   function barTooltip(bucket, series, selectedRange) {
@@ -1565,35 +1514,17 @@ module.exports = plugin.defineWindow((ctx) => {
       ]),
       ui.text(compactNumber(bucket.total) + " tokens", { key: "tt-total", size: 12, color: "text-base", mono: true, weight: "semibold" }),
     ]
-    for (let i = 0; i < TOKEN_TYPES.length; i++) {
-      const t = TOKEN_TYPES[i]
-      rows.push(
-        ui.row({ key: "tt-row-" + t.key, w: "full", align: "center", gap: 6 }, [
-          ui.box({ key: "tt-dot-" + t.key, w: 6, h: 6, radius: 3, fill: t.color, shrink: false }),
-          ui.text(t.label, { key: "tt-label-" + t.key, size: 10, color: "text-weak", grow: 1, minW: 0 }),
-          ui.text(compactNumber(num(bucket.types[t.key])), {
-            key: "tt-value-" + t.key,
-            size: 10,
-            color: "text-base",
-            mono: true,
-            shrink: false,
-          }),
-        ]),
-      )
-    }
+    if (bucket.requests > 0) rows.push(barMetricRow("requests", "Requests", formatInt(bucket.requests)))
+    if (bucket.costMicroCents > 0) rows.push(barMetricRow("cost", "Cost", costText(bucket.costMicroCents)))
     return ui.col({ key: "usage-bar-tip", gap: 4, minW: 176, pr: 6 }, rows)
   }
 
   function barStack(bucket, maxTotal) {
     if (!bucket || bucket.total <= 0 || maxTotal <= 0) return null
     const barH = Math.max(5, Math.round((bucket.total / maxTotal) * CHART_H))
-    const heights = segmentHeights(bucket.types, barH)
-    const segs = []
-    for (let i = TOKEN_TYPES.length - 1; i >= 0; i--) {
-      const h = heights[i]
-      if (h > 0) segs.push(ui.box({ key: "seg-" + TOKEN_TYPES[i].key, w: "full", h: h, fill: TOKEN_TYPES[i].color }))
-    }
-    return ui.col({ key: "bar-stack", w: "full", h: barH, gap: 0, clip: true, radius: 2 }, segs)
+    return ui.col({ key: "bar-stack", w: "full", h: barH, gap: 0, clip: true, radius: 2 }, [
+      ui.box({ key: "seg-total", w: "full", h: barH, fill: "accent" }),
+    ])
   }
 
   function chartBlock(view, info) {
@@ -1730,7 +1661,7 @@ module.exports = plugin.defineWindow((ctx) => {
             color: "text-base",
             mono: true,
           }),
-          ui.text(formatInt(info.sessions) + " sessions · " + formatInt(info.prompts) + " prompts", {
+          ui.text(formatInt(info.requests) + " requests", {
             key: "usage-total-meta",
             size: 10,
             color: "text-faint",
@@ -1785,22 +1716,18 @@ module.exports = plugin.defineWindow((ctx) => {
 
     children.push(tokenChartCard(view, matching))
     children.push(typesCard(matching))
-    const meta = [
-      formatInt(matching.subagents) + " subagents",
-      formatInt(matching.prompts) + " prompts",
-      formatInt(matching.steps) + " steps",
-    ]
-    if (matching.cost > 0) meta.push("Cost $" + matching.cost.toFixed(2))
-    children.push(
-      ui.text(meta.join("  ·  "), {
-        key: "usage-meta",
-        w: "full",
-        pr: 8,
-        size: 10,
-        color: "text-faint",
-        mono: true,
-      }),
-    )
+    if (matching.cost > 0) {
+      children.push(
+        ui.text("Cost " + costText(matching.costMicroCents), {
+          key: "usage-meta",
+          w: "full",
+          pr: 8,
+          size: 10,
+          color: "text-faint",
+          mono: true,
+        }),
+      )
+    }
     if (tokenStatus === "error" && tokenError) {
       children.push(
         ui.text("Showing last known token usage. " + tokenError, {

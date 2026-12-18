@@ -11,10 +11,10 @@ Built for the new Desktop plugin API (`plugin.toml` + CommonJS `init.js`, contra
 - **Bottom-right pill**: thin progress rings for the 5-hour, weekly, and monthly limits, with percentages shown next to the rings (`GO [ring] 5h 1% [ring] Week 30% [ring] Month 49%`). No numbers inside the rings; the pill has no background or border, only a subtle hover highlight.
 - **Tooltip**: hover the pill to see each window's percentage and reset countdown.
 - **Limits tab**: compact dialog (480 px wide, auto height) with three window cards (5-hour, Weekly, Monthly), a detail card for the selected window (used / remaining, resets in, status, share of the allowance), and Refresh.
-- **Tokens tab**: larger dialog (880×680) with a period selector — Today, 7d, 30d, All, and Custom.
+- **Tokens tab**: larger dialog (880×680) with a period selector — Today, 7d, 30d, All, and Custom. All token figures come from the OpenCode Console usage API for the signed-in OpenCode Go credential.
 - **Custom date range**: choose `From` and `To` dates (`YYYY-MM-DD`) and click **Apply** or press Enter. Invalid input (bad format, start after end, future date) shows an inline hint without changing the current data; returning to Custom with an invalid draft resets the fields to the last applied range.
-- **Stacked activity chart**: tokens over time split into Input, Output, Reasoning, Cache read, and Cache write. Buckets are hourly for Today, daily up to 60 days, weekly up to 180 days, and monthly for longer ranges. Hovering a bar shows its total, share of the range, and the breakdown by token type.
-- **Summary and By type**: total tokens, exact count, sessions / prompts / subagents / steps, and a five-column token type breakdown for the selected range.
+- **Activity chart**: total tokens over time from the Console daily (or hourly, for Today) usage buckets. Buckets are hourly for Today, daily up to 60 days, weekly up to 180 days, and monthly for longer ranges. Hovering a bar shows its tokens, share of the range, requests, and cost. Per-type values are not available per bucket from the site, so bars are not split by type.
+- **Summary and By type**: total tokens, exact count, requests, cost, and the five token types reported by the site for the selected range: Input, Output, Cache read, Cache write 5m, and Cache write 1h. Local-only fields (Reasoning, sessions, prompts, subagents, steps) are omitted because the site does not report them.
 - **Persistence**: selected window, active tab, token period, and custom dates are saved in global plugin stores and restored on reload.
 - **Updates**: limits refresh every 60 seconds; the Tokens tab and Refresh update on demand.
 
@@ -38,7 +38,7 @@ Built for the new Desktop plugin API (`plugin.toml` + CommonJS `init.js`, contra
 
    Relative paths resolve from the config file that contains the entry. Do not also place it in `~/.config/opencode/plugins/`, or it will be discovered twice.
 
-3. Reload the Desktop app (or reopen the window). On first run, Desktop asks you to enable the plugin — confirm it. The plugin requests the **`network`** and **`process`** capabilities: it calls the OpenCode Go usage endpoint and runs the OpenCode CLI for credentials and local stats.
+3. Reload the Desktop app (or reopen the window). On first run, Desktop asks you to enable the plugin — confirm it. The plugin requests the **`network`** and **`process`** capabilities: it calls the OpenCode Go and OpenCode Console usage endpoints and runs the OpenCode CLI only to read the stored credential (`opencode auth export`).
 
 ## Usage
 
@@ -50,8 +50,8 @@ Built for the new Desktop plugin API (`plugin.toml` + CommonJS `init.js`, contra
 ## How it works
 
 - **Limits**: reads the local server resource `GET /api/experimental/usage/limits` (scoped to the current composer directory) for the three Go meters. If the server data is unavailable, the plugin reads the OpenCode Go credential via `opencode auth export` and calls `https://opencode.ai/zen/go/v1/usage` with a bearer token as a fallback.
-- **Token stats**: runs the bundled OpenCode CLI with `stats --json --cost ...` to read locally recorded token usage. Custom ranges are computed from two cumulative snapshots (`--days N`), so ranges that end in the past work too; message data is used for hourly buckets on Today.
-- Both data sources are accessed locally through the Desktop plugin services; no data is sent anywhere except the OpenCode Go usage endpoint.
+- **Token stats**: reads the OpenCode Go credential via `opencode auth export` and calls the OpenCode Console API with it as a bearer token: `GET https://opencode.ai/console/api/usage/summary` for the totals and five token types, and `GET https://opencode.ai/console/api/usage/cost-by-day` for the chart buckets (daily for 7d/30d/All/Custom, hourly for Today). Today is anchored to local midnight via `since`; Custom passes `from`/`to` dates to the same endpoints. No local session, message, or `opencode stats` data is used.
+- Both data sources are accessed through the Desktop plugin services; no data is sent anywhere except `opencode.ai` endpoints.
 
 ## State
 
@@ -66,7 +66,7 @@ Saved in global plugin stores:
 
 ```text
 plugin.toml        Plugin manifest (id, contract, capabilities, stores)
-init.js            Window half: pill, dialogs, charts, limits and stats loading
+init.js            Window half: pill, dialogs, charts, limits and Console token stats loading
 ```
 
 ## License
