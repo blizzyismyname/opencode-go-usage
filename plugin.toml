@@ -1,0 +1,28 @@
+id = "go-usage"
+name = "Go Usage"
+version = "0.5.4"
+contract = "1.21"
+description = "Minimal bottom-right OpenCode Go usage pill with thin rings, compact limits, token activity charts and a custom date filter."
+entry = "init.js"
+license = "MIT"
+capabilities = ["network", "process"]
+
+[[stores]]
+name = "selected-window"
+scope = "global"
+
+[[stores]]
+name = "stats-range"
+scope = "global"
+
+[[stores]]
+name = "stats-custom-from"
+scope = "global"
+
+[[stores]]
+name = "stats-custom-to"
+scope = "global"
+
+[[stores]]
+name = "active-tab"
+scope = "global"
