@@ -131,6 +131,14 @@ function costText(microCents) {
   return "$" + usd.toFixed(2)
 }
 
+function limitPercentText(value) {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n <= 0) return "0%"
+  if (n < 0.05) return "<0.1%"
+  if (n > 99.95) return "100%"
+  return n.toFixed(1) + "%"
+}
+
 function shareText(part, whole) {
   const p = Number(part) || 0
   const w = Number(whole) || 0
@@ -223,6 +231,157 @@ function parseSummary(json) {
     cost: costMicroCents / 100000000,
     costMicroCents: costMicroCents,
   }
+}
+
+function parseGoLimit(json) {
+  if (!json || typeof json !== "object") return null
+  const access = json.access && typeof json.access === "object" ? json.access : null
+  const meters = access && access.meters && typeof access.meters === "object" ? access.meters : null
+  const month = meters && meters.month && typeof meters.month === "object" ? meters.month : null
+  if (!month) return null
+  const limitMicroCents = num(month.limitMicroCents)
+  const usedMicroCents = num(month.usedMicroCents)
+  if (limitMicroCents <= 0) return null
+  const resetsMs = Date.parse(String(month.resetsAt || ""))
+  let cycleStartIdx = null
+  let cycleEndIdx = null
+  if (Number.isFinite(resetsMs)) {
+    const d = new Date(resetsMs)
+    const months = Math.max(1, Math.round(num(json.billingMonths) || 1))
+    const start = new Date(
+      Date.UTC(
+        d.getUTCFullYear(),
+        d.getUTCMonth() - months,
+        d.getUTCDate(),
+        d.getUTCHours(),
+        d.getUTCMinutes(),
+        d.getUTCSeconds(),
+        d.getUTCMilliseconds(),
+      ),
+    )
+    cycleStartIdx = Math.floor(start.getTime() / DAY_MS)
+    cycleEndIdx = Math.floor(resetsMs / DAY_MS)
+  }
+  return {
+    limitMicroCents: limitMicroCents,
+    usedMicroCents: usedMicroCents,
+    usedPct: (usedMicroCents / limitMicroCents) * 100,
+    cycleStartIdx: cycleStartIdx,
+    cycleEndIdx: cycleEndIdx,
+  }
+}
+
+function parseUsageCsv(text) {
+  if (typeof text !== "string" || !text.trim()) return null
+  const lines = text.split(/\r?\n/)
+  function parseLine(line) {
+    const out = []
+    let field = ""
+    let inQuotes = false
+    for (let i = 0; i < line.length; i++) {
+      const ch = line.charAt(i)
+      if (inQuotes) {
+        if (ch === '"') {
+          if (line.charAt(i + 1) === '"') {
+            field += '"'
+            i += 1
+          } else {
+            inQuotes = false
+          }
+        } else {
+          field += ch
+        }
+      } else if (ch === '"') {
+        inQuotes = true
+      } else if (ch === ",") {
+        out.push(field)
+        field = ""
+      } else {
+        field += ch
+      }
+    }
+    out.push(field)
+    return out
+  }
+  let header = null
+  const rows = {}
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li]
+    if (!line.trim()) continue
+    const cols = parseLine(line)
+    if (!header) {
+      header = {}
+      for (let ci = 0; ci < cols.length; ci++) header[cols[ci].replace(/^\uFEFF/, "").trim()] = ci
+      continue
+    }
+    const day = cols[header.day] || ""
+    const idx = dayIndexFromYmd(day)
+    if (idx == null) continue
+    let rec = rows[idx]
+    if (!rec) {
+      rec = { types: zeroTypes(), total: 0, requests: 0, costMicroCents: 0 }
+      rows[idx] = rec
+    }
+    rec.types.input += num(cols[header.input_tokens])
+    rec.types.output += num(cols[header.output_tokens])
+    rec.types.cacheRead += num(cols[header.cache_read_tokens])
+    rec.types.cacheWrite5m += num(cols[header.cache_write_5m_tokens])
+    rec.types.cacheWrite1h += num(cols[header.cache_write_1h_tokens])
+    rec.requests += num(cols[header.requests])
+    rec.costMicroCents += num(cols[header.cost_micro_cents])
+  }
+  if (
+    !header ||
+    header.day == null ||
+    header.input_tokens == null ||
+    header.output_tokens == null ||
+    header.cache_read_tokens == null ||
+    header.cache_write_5m_tokens == null ||
+    header.cache_write_1h_tokens == null
+  ) {
+    return null
+  }
+  const keys = Object.keys(rows)
+  for (let i = 0; i < keys.length; i++) {
+    const rec = rows[keys[i]]
+    finalizeTypes(rec.types)
+    rec.total = rec.types.total
+  }
+  return rows
+}
+
+function buildLimitContext(goJson, exportByDay) {
+  const info = parseGoLimit(goJson)
+  if (!info) return null
+  let cycleCostMicroCents = 0
+  if (exportByDay) {
+    const keys = Object.keys(exportByDay)
+    for (let i = 0; i < keys.length; i++) {
+      const idx = Number(keys[i])
+      if (info.cycleStartIdx != null && idx < info.cycleStartIdx) continue
+      if (info.cycleEndIdx != null && idx > info.cycleEndIdx) continue
+      cycleCostMicroCents += num(exportByDay[keys[i]].costMicroCents)
+    }
+  }
+  return {
+    limitMicroCents: info.limitMicroCents,
+    usedPct: info.usedPct,
+    cycleStartIdx: info.cycleStartIdx,
+    cycleEndIdx: info.cycleEndIdx,
+    cycleCostMicroCents: cycleCostMicroCents,
+  }
+}
+
+function inLimitCycle(limit, dayIdx) {
+  if (!limit || dayIdx == null) return false
+  if (limit.cycleStartIdx != null && dayIdx < limit.cycleStartIdx) return false
+  if (limit.cycleEndIdx != null && dayIdx > limit.cycleEndIdx) return false
+  return true
+}
+
+function limitPctForCycleCost(limit, cycleCostMicroCents) {
+  if (!limit || !(cycleCostMicroCents > 0) || !(limit.cycleCostMicroCents > 0)) return null
+  return (cycleCostMicroCents / limit.cycleCostMicroCents) * limit.usedPct
 }
 
 function rangeByKey(key) {
@@ -366,6 +525,9 @@ function fallbackSeries(parsed, requestedRange) {
         total: parsed.totalTokens,
         requests: parsed.requests,
         costMicroCents: parsed.costMicroCents,
+        types: parsed.types,
+        hasTypes: true,
+        limitPct: null,
       },
     ],
   }
@@ -718,14 +880,14 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  async function fetchConsoleJson(path, key) {
+  async function fetchConsole(path, key, accept) {
     if (!Http) throw new Error("The network service is unavailable in this app build")
     let res = null
     try {
       res = await Http.FetchAsync({
         url: CONSOLE_API_URL + path,
         method: "GET",
-        headers: { Authorization: "Bearer " + key, Accept: "application/json" },
+        headers: { Authorization: "Bearer " + key, Accept: accept },
         timeout: 20,
       })
     } catch (e) {
@@ -740,8 +902,27 @@ module.exports = plugin.defineWindow((ctx) => {
       const msg = res.error ? String(res.error) : "HTTP " + res.status
       throw new Error("OpenCode Console API error (" + msg + ")")
     }
-    if (!res.json || typeof res.json !== "object") throw new Error("Unexpected response from the OpenCode Console API")
-    return res.json
+    return res
+  }
+
+  async function fetchConsoleJson(path, key) {
+    const res = await fetchConsole(path, key, "application/json")
+    let json = res.json
+    if ((!json || typeof json !== "object") && typeof res.text === "string") {
+      try {
+        json = JSON.parse(res.text)
+      } catch (e) {
+        json = null
+      }
+    }
+    if (!json || typeof json !== "object") throw new Error("Unexpected response from the OpenCode Console API")
+    return json
+  }
+
+  async function fetchConsoleText(path, key, accept) {
+    const res = await fetchConsole(path, key, accept || "text/plain")
+    if (typeof res.text !== "string") throw new Error("Empty response from the OpenCode Console API")
+    return res.text
   }
 
   function extractCostRecords(json) {
@@ -769,16 +950,19 @@ module.exports = plugin.defineWindow((ctx) => {
     return out
   }
 
-  function buildHourlySeries(records) {
+  function buildHourlySeries(records, limit, dayIdx) {
     const buckets = []
     for (let h = 0; h < 24; h++) {
       buckets.push({
         key: "h-" + h,
         axis: pad2(h),
-        title: "Today · " + pad2(h) + ":00-" + pad2((h + 1) % 24) + ":00",
+        title: pad2(h) + ":00-" + pad2((h + 1) % 24) + ":00",
         total: 0,
         requests: 0,
         costMicroCents: 0,
+        types: null,
+        hasTypes: false,
+        limitPct: null,
       })
     }
     for (let i = 0; i < records.length; i++) {
@@ -797,6 +981,9 @@ module.exports = plugin.defineWindow((ctx) => {
       total += buckets[i].total
       requests += buckets[i].requests
       costMicroCents += buckets[i].costMicroCents
+      buckets[i].limitPct = inLimitCycle(limit, dayIdx)
+        ? limitPctForCycleCost(limit, buckets[i].costMicroCents)
+        : null
     }
     return {
       kind: "hour",
@@ -808,7 +995,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  function buildDailySeries(plan, records) {
+  function buildDailySeries(plan, records, exportByDay, limit) {
     const byDay = {}
     for (let i = 0; i < records.length; i++) {
       const rec = records[i]
@@ -847,13 +1034,28 @@ module.exports = plugin.defineWindow((ctx) => {
       let total = 0
       let requests = 0
       let costMicroCents = 0
+      let cycleCostMicroCents = 0
+      const types = zeroTypes()
+      let typed = false
       for (let d = earliestIdx; d <= latestIdx; d++) {
         const acc = byDay[d]
-        if (!acc) continue
-        total += acc.total
-        requests += acc.requests
-        costMicroCents += acc.costMicroCents
+        if (acc) {
+          total += acc.total
+          requests += acc.requests
+          costMicroCents += acc.costMicroCents
+          if (inLimitCycle(limit, d)) cycleCostMicroCents += acc.costMicroCents
+        }
+        const exp = exportByDay ? exportByDay[d] : null
+        if (exp) {
+          typed = true
+          for (let ti = 0; ti < TOKEN_TYPES.length; ti++) {
+            const tk = TOKEN_TYPES[ti].key
+            types[tk] += num(exp.types[tk])
+          }
+        }
       }
+      if (!typed && total <= 0 && costMicroCents <= 0) typed = true
+      if (typed) finalizeTypes(types)
       let axis = ""
       let title = ""
       if (step === 1) {
@@ -870,6 +1072,9 @@ module.exports = plugin.defineWindow((ctx) => {
         total: total,
         requests: requests,
         costMicroCents: costMicroCents,
+        types: typed ? types : null,
+        hasTypes: typed,
+        limitPct: limitPctForCycleCost(limit, cycleCostMicroCents),
       })
     }
     let total = 0
@@ -890,10 +1095,10 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  function buildSeries(plan, records) {
+  function buildSeries(plan, records, exportByDay, limit) {
     if (!records) return null
-    if (plan.mode === "hour") return buildHourlySeries(records)
-    return buildDailySeries(plan, records)
+    if (plan.mode === "hour") return buildHourlySeries(records, limit, plan.utcTodayIdx)
+    return buildDailySeries(plan, records, exportByDay, limit)
   }
 
   async function loadTokenStats() {
@@ -917,16 +1122,24 @@ module.exports = plugin.defineWindow((ctx) => {
         )
       }
       const plan = consoleQueryPlan(requestedRange, now)
-      const pair = await Promise.all([
+      const results = await Promise.all([
         fetchConsoleJson("/usage/summary?" + plan.summary, key),
         fetchConsoleJson("/usage/cost-by-day?" + plan.series, key).catch(function () {
           return null
         }),
+        fetchConsoleJson("/go/status", key).catch(function () {
+          return null
+        }),
+        fetchConsoleText("/v2/usage/export?range=90d", key, "text/csv").catch(function () {
+          return null
+        }),
       ])
-      parsed = parseSummary(pair[0])
+      parsed = parseSummary(results[0])
       if (!parsed) throw new Error("Unexpected response from the OpenCode Console API")
-      const records = pair[1] == null ? null : extractCostRecords(pair[1])
-      series = records ? buildSeries(plan, records) : null
+      const records = results[1] == null ? null : extractCostRecords(results[1])
+      const exportByDay = results[3] == null ? null : parseUsageCsv(results[3])
+      const limit = buildLimitContext(results[2], exportByDay)
+      series = records ? buildSeries(plan, records, exportByDay, limit) : null
       if (series && parsed.totalTokens > 0 && series.total <= 0) series = null
       if (!series) {
         series = fallbackSeries(parsed, requestedRange)
@@ -1482,6 +1695,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
   function barA11y(bucket, series, selectedRange) {
     let text =
+      (series.kind === "hour" ? "Today, " : "") +
       bucket.title +
       ", " +
       formatInt(bucket.total) +
@@ -1489,7 +1703,16 @@ module.exports = plugin.defineWindow((ctx) => {
       shareText(bucket.total, series.total) +
       " of " +
       rangeWord(selectedRange)
+    if (bucket.hasTypes && bucket.types) {
+      const parts = []
+      for (let i = 0; i < TOKEN_TYPES.length; i++) {
+        const t = TOKEN_TYPES[i]
+        parts.push(t.label + " " + formatInt(num(bucket.types[t.key])))
+      }
+      text += ", " + parts.join(", ")
+    }
     if (bucket.requests > 0) text += ", " + formatInt(bucket.requests) + " requests"
+    if (bucket.limitPct != null) text += ", " + limitPercentText(bucket.limitPct) + " of monthly limit"
     return text
   }
 
@@ -1497,6 +1720,20 @@ module.exports = plugin.defineWindow((ctx) => {
     return ui.row({ key: "tt-row-" + key, w: "full", align: "center", gap: 6 }, [
       ui.text(label, { key: "tt-label-" + key, size: 10, color: "text-weak", grow: 1, minW: 0 }),
       ui.text(value, { key: "tt-value-" + key, size: 10, color: "text-base", mono: true, shrink: false }),
+    ])
+  }
+
+  function barTypeRow(t, bucket) {
+    return ui.row({ key: "tt-row-" + t.key, w: "full", align: "center", gap: 6 }, [
+      ui.box({ key: "tt-dot-" + t.key, w: 6, h: 6, radius: 3, fill: t.color, shrink: false }),
+      ui.text(t.label, { key: "tt-label-" + t.key, size: 10, color: "text-weak", grow: 1, minW: 0 }),
+      ui.text(compactNumber(num(bucket.types[t.key])), {
+        key: "tt-value-" + t.key,
+        size: 10,
+        color: "text-base",
+        mono: true,
+        shrink: false,
+      }),
     ])
   }
 
@@ -1514,9 +1751,17 @@ module.exports = plugin.defineWindow((ctx) => {
       ]),
       ui.text(compactNumber(bucket.total) + " tokens", { key: "tt-total", size: 12, color: "text-base", mono: true, weight: "semibold" }),
     ]
+    if (bucket.hasTypes && bucket.types) {
+      for (let i = 0; i < TOKEN_TYPES.length; i++) rows.push(barTypeRow(TOKEN_TYPES[i], bucket))
+    } else if (series.kind === "hour") {
+      rows.push(ui.text("Token types are shown per day only", { key: "tt-types-note", size: 9, color: "text-faint", wrap: true }))
+    } else {
+      rows.push(ui.text("Token types unavailable for this period", { key: "tt-types-note", size: 9, color: "text-faint", wrap: true }))
+    }
     if (bucket.requests > 0) rows.push(barMetricRow("requests", "Requests", formatInt(bucket.requests)))
     if (bucket.costMicroCents > 0) rows.push(barMetricRow("cost", "Cost", costText(bucket.costMicroCents)))
-    return ui.col({ key: "usage-bar-tip", gap: 4, minW: 176, pr: 6 }, rows)
+    if (bucket.limitPct != null) rows.push(barMetricRow("limit", "Monthly limit used", limitPercentText(bucket.limitPct)))
+    return ui.col({ key: "usage-bar-tip", gap: 4, minW: 240, pr: 6 }, rows)
   }
 
   function barStack(bucket, maxTotal) {

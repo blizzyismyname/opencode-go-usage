@@ -1,8 +1,8 @@
 id = "go-usage"
 name = "Go Usage"
-version = "0.6.0"
+version = "0.6.1"
 contract = "1.21"
-description = "Minimal bottom-right OpenCode Go usage pill with thin rings, compact limits, token activity from the OpenCode Console and a custom date filter."
+description = "Minimal bottom-right OpenCode Go usage pill with thin rings, compact limits, console token activity with per-type limit tooltips and a custom date filter."
 entry = "init.js"
 license = "MIT"
 capabilities = ["network", "process"]
