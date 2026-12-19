@@ -1,0 +1,10 @@
+{
+  "name": "opencode-go-usage",
+  "version": "0.6.1",
+  "description": "Minimal bottom-right OpenCode Go usage pill with thin rings, compact limits and console token activity.",
+  "license": "MIT",
+  "exports": {
+    "./gui-experimental": "./plugin.toml",
+    "./package.json": "./package.json"
+  }
+}
